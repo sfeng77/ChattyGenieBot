@@ -118,3 +118,25 @@ python -m bench.runner --repeats 5 --think off
   `AgentRuntime.__init__` 加个 `tools_override: list | None = None` 参数即可。
 - error_recovery 类任务的"优雅恢复"目前只检查 responded;更严格可以加
   关键词断言或 LLM judge,建议先看几个真实输出再定标准。
+
+## 生产回归闭环:/bad -> import_traces -> 人工审核 -> 回归测试
+每个 turn 都会记录一条 trace(见 `app/observability/`,`TRACES_ENABLED` 默认开启,
+写入 `TRACES_DB_PATH`,默认 `data/traces/traces.db`)。当线上出现一个坏回复:
+
+1. 在 Telegram 里对当前 chat 发 `/bad`,把这个 chat 最近一条 trace 标记为
+   `flagged`。用 `/debug` 可以先看这条 trace 的工具调用/参数/耗时/token,确认
+   标错了没有。
+2. 跑 `python -m bench.import_traces`,把所有 `flagged` 且未导出过的 trace
+   转成任务骨架,合并写入 `bench/tasks_from_production.json`(按 id 合并,
+   重复跑不会产生重复条目,已导出的 trace 会标记 `exported=1` 不再重复导出)。
+3. **人工审核**每个新任务:`expected_tools` / `_observed.tools_called` 只是
+   "当时实际调用了什么"(也就是被判定为错的行为本身),不是"应该调用什么"。
+   需要手动改成期望的正确行为,按需补 `expected_params` / `response_must_contain`
+   等字段,再删掉 `_observed` / `_TODO` 这两个仅供审核参考、评分时会被忽略的字段。
+4. 审核完成后,把这些任务合并进 `bench/tasks.json`(或直接用
+   `--tasks bench/tasks_from_production.json` 跑),纳入常规回归:
+   ```bash
+   python -m bench.runner --tasks bench/tasks_from_production.json --repeats 5
+   ```
+   这样每一次线上标记的坏 case 都能变成一条可重复验证的回归测试,防止同一个
+   问题再次上线不被发现。

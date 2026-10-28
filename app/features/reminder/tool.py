@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Annotated
 
 import dateparser
+import tzlocal
 from agents import function_tool
 from pydantic import Field
 
@@ -31,14 +32,21 @@ def schedule_reminder_job(
     """Register a one-shot PTB JobQueue job that fires the reminder."""
 
     async def _fire(context) -> None:
+        LOGGER.info("Firing reminder id=%s chat_id=%s", reminder_id, chat_id)
         try:
             await context.bot.send_message(chat_id=chat_id, text=f"⏰ 提醒：{message}")
+            LOGGER.info("Reminder id=%s delivered to chat_id=%s", reminder_id, chat_id)
         except Exception:
             LOGGER.exception("Failed to deliver reminder chat_id=%s id=%s", chat_id, reminder_id)
         finally:
             store.mark_done(reminder_id)
 
-    application.job_queue.run_once(_fire, when=delay, name=f"reminder-{reminder_id}")
+    application.job_queue.run_once(
+        _fire,
+        when=delay,
+        name=f"reminder-{reminder_id}",
+        job_kwargs={"misfire_grace_time": 300},
+    )
 
 
 def create_reminder_tool(store: ReminderStore, application: "Application"):
@@ -72,6 +80,7 @@ def create_reminder_tool(store: ReminderStore, application: "Application"):
             settings={
                 "PREFER_DATES_FROM": "future",
                 "RETURN_AS_TIMEZONE_AWARE": True,
+                "TIMEZONE": tzlocal.get_localzone_name(),
             },
         )
         if parsed is None:

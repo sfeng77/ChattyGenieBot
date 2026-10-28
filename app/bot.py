@@ -7,7 +7,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from functools import wraps
 from pathlib import Path
-from typing import Any, Awaitable, Callable, List, Sequence, Set
+from typing import Any, Awaitable, Callable, Dict, List, Sequence, Set
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Message, Update, User, Voice
 from telegram.constants import ChatAction, ChatType, ParseMode
@@ -222,7 +222,9 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         "/help - command reference\n"
         "/clear - clear conversation memory\n"
         "/progress - toggle live progress updates for this chat\n"
-        "/recap - summarize last 1h/1d of this chat"
+        "/recap - summarize last 1h/1d of this chat\n"
+        "/debug - show trace anatomy of the latest turn\n"
+        "/bad - flag the latest turn as a bad response"
     )
 
 
@@ -267,6 +269,112 @@ async def toggle_progress(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         metadata={"telegram_message_id": message.id, "progress_enabled": new_state},
     )
     await message.reply_text(f"Progress updates {status} for this chat.")
+
+
+def _format_debug_trace(trace: Dict[str, Any], spans: List[Dict[str, Any]]) -> str:
+    """Render a compact anatomy of the latest turn for /debug (plain text, no
+    markdown links), truncated to stay under Telegram's 4096-char message limit.
+    """
+    started_at = trace.get("started_at")
+    ended_at = trace.get("ended_at")
+    elapsed = f"{(ended_at - started_at):.1f}s" if started_at and ended_at else "?"
+    when = (
+        datetime.fromtimestamp(started_at, tz=timezone.utc).strftime("%Y-%m-%d %H:%M")
+        if started_at
+        else "?"
+    )
+    model = trace.get("model") or "?"
+    lines = [f"turn {when} ({elapsed}) model={model}"]
+
+    items_before = trace.get("session_items_before")
+    pruned = "yes" if trace.get("pruned") else "no"
+    lines.append(f"context: {items_before if items_before is not None else '?'} items | pruned: {pruned}")
+
+    function_spans = [s for s in spans if s.get("kind") == "function"]
+    for i, span in enumerate(function_spans, start=1):
+        name = span.get("name") or "tool"
+        span_started = span.get("started_at")
+        span_ended = span.get("ended_at")
+        span_elapsed = f" ({span_ended - span_started:.1f}s)" if span_started and span_ended else ""
+        call_input = _truncate(span.get("input") or "", 80)
+        call_output = _truncate(span.get("output") or "", 80)
+        error = span.get("error")
+        if error:
+            lines.append(f"{i}. {name} {call_input} -> ERROR: {_truncate(str(error), 80)}{span_elapsed}")
+        else:
+            lines.append(f"{i}. {name} {call_input} -> {call_output}{span_elapsed}")
+
+    tokens_in = sum(int(s.get("tokens_in") or 0) for s in spans if s.get("kind") == "generation")
+    tokens_out = sum(int(s.get("tokens_out") or 0) for s in spans if s.get("kind") == "generation")
+    if tokens_in or tokens_out:
+        lines.append(f"tokens: {tokens_in} in / {tokens_out} out")
+
+    if trace.get("error"):
+        lines.append(f"error: {_truncate(str(trace['error']), 200)}")
+
+    text = "\n".join(lines)
+    limit = 4000
+    if len(text) > limit:
+        text = text[: limit - 20] + "\n...[truncated]"
+    return text
+
+
+@require_authorized
+async def debug_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    if message is None:
+        return
+    LOGGER.info("/debug invoked by chat_id=%s", message.chat_id)
+    runtime: AgentRuntime = context.application.bot_data[AGENT_RUNTIME_KEY]
+    from_user = message.from_user
+    runtime.log_message(
+        message.chat_id,
+        content=message.text or "/debug",
+        sender_id=str(from_user.id) if from_user and from_user.id is not None else None,
+        created_at=message.date,
+        metadata={"telegram_message_id": message.id},
+    )
+    trace_store = runtime.get_trace_store()
+    if trace_store is None:
+        await message.reply_text("Tracing is disabled for this deployment.")
+        return
+    trace = trace_store.latest_trace(message.chat_id)
+    if trace is None:
+        await message.reply_text("No trace recorded yet for this chat.")
+        return
+    spans = trace_store.spans_for(trace["trace_id"])
+    await message.reply_text(_format_debug_trace(trace, spans))
+
+
+@require_authorized
+async def bad_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    if message is None:
+        return
+    LOGGER.info("/bad invoked by chat_id=%s", message.chat_id)
+    runtime: AgentRuntime = context.application.bot_data[AGENT_RUNTIME_KEY]
+    from_user = message.from_user
+    runtime.log_message(
+        message.chat_id,
+        content=message.text or "/bad",
+        sender_id=str(from_user.id) if from_user and from_user.id is not None else None,
+        created_at=message.date,
+        metadata={"telegram_message_id": message.id},
+    )
+    trace_store = runtime.get_trace_store()
+    if trace_store is None:
+        await message.reply_text("Tracing is disabled for this deployment.")
+        return
+    trace_id = trace_store.mark_flagged(message.chat_id)
+    if trace_id is None:
+        await message.reply_text("No trace recorded yet for this chat.")
+        return
+    trace = trace_store.latest_trace(message.chat_id)
+    preview = _truncate((trace or {}).get("user_input") or "", 50)
+    if preview:
+        await message.reply_text(f'Flagged turn: "{preview}"')
+    else:
+        await message.reply_text("Flagged the most recent turn.")
 
 
 @require_authorized
@@ -465,6 +573,38 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         return
 
     settings: Settings = context.application.bot_data[SETTINGS_KEY]
+
+    max_age = settings.asr_max_message_age_s
+    if max_age > 0 and message.date is not None:
+        age_s = (datetime.now(timezone.utc) - message.date).total_seconds()
+        if age_s > max_age:
+            LOGGER.info(
+                "Skipping transcription for stale voice note (chat_id=%s, age=%.0fs, limit=%ss)",
+                message.chat_id,
+                age_s,
+                max_age,
+            )
+            stale_user = message.from_user
+            stale_sender_id = (
+                str(stale_user.id) if stale_user and stale_user.id is not None else None
+            )
+            stale_runtime: AgentRuntime = context.application.bot_data[AGENT_RUNTIME_KEY]
+            stale_runtime.log_message(
+                message.chat_id,
+                content="(voice note not transcribed: received while the bot was offline)",
+                sender_id=stale_sender_id,
+                created_at=message.date,
+                metadata={
+                    "telegram_message_id": message.id,
+                    "voice_file_id": message.voice.file_id,
+                    "voice_duration": int(getattr(message.voice, "duration", 0) or 0),
+                    "voice_file_size": int(getattr(message.voice, "file_size", 0) or 0),
+                    "asr_status": "skipped_stale",
+                    "message_age_s": round(age_s),
+                },
+            )
+            return
+
     if not settings.asr_enabled:
         await message.reply_text("Voice transcription is disabled for this deployment.")
         return
@@ -843,9 +983,9 @@ async def _run_agent_turn(
 
     final_plain = final_text or response or "I am sorry, I could not formulate a response."
     final_plain = final_plain.strip() or "I am sorry, I could not formulate a response."
-    prepared_plain = _prepare_agent_message(final_plain, citation_urls)
 
     try:
+        prepared_plain = _prepare_agent_message(final_plain, citation_urls)
         if progress_enabled:
             await _send_markdown_with_fallback(
                 message.reply_text,
@@ -863,12 +1003,7 @@ async def _run_agent_turn(
     except Exception:  # noqa: BLE001
         LOGGER.exception("Failed to send final message", exc_info=True)
         try:
-            await _send_markdown_with_fallback(
-                placeholder.edit_text,
-                prepared_plain,
-                raw_text=final_plain,
-                disable_preview=False,
-            )
+            await placeholder.edit_text(final_plain)
         except Exception:  # noqa: BLE001
             LOGGER.exception("Fallback edit failed", exc_info=True)
             await message.reply_text(final_plain)
@@ -878,6 +1013,21 @@ async def _run_agent_turn(
         except Exception:  # noqa: BLE001
             LOGGER.exception("Failed to delete progress message", exc_info=True)
 
+
+
+async def _global_error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    exc = context.error
+    LOGGER.exception("Unhandled exception in handler", exc_info=exc)
+    if not isinstance(update, Update):
+        return
+    msg = update.effective_message
+    if msg is None:
+        return
+    exc_summary = f"{type(exc).__name__}: {exc}" if exc else "Unknown error"
+    try:
+        await msg.reply_text(f"Something went wrong:\n{exc_summary}")
+    except Exception:  # noqa: BLE001
+        LOGGER.exception("Error handler failed to notify user")
 
 
 def build_application(settings: Settings) -> Application:
@@ -920,6 +1070,7 @@ def build_application(settings: Settings) -> Application:
         now = datetime.now(timezone.utc)
         pending = reminder_store.get_pending_reminders()
         restored = 0
+        fired_late = 0
         for row in pending:
             try:
                 remind_at = parse_remind_at(str(row["remind_at"]))
@@ -928,7 +1079,23 @@ def build_application(settings: Settings) -> Application:
                 reminder_store.mark_done(int(row["id"]))
                 continue
             if remind_at <= now:
+                # Reminder was missed while the bot was down — deliver it now
+                LOGGER.info(
+                    "Delivering overdue reminder id=%s (was due %s, now %s)",
+                    row["id"], remind_at.isoformat(), now.isoformat(),
+                )
+                try:
+                    await app.bot.send_message(
+                        chat_id=int(row["chat_id"]),
+                        text=f"⏰ 提醒（已延迟）：{row['message']}",
+                    )
+                except Exception:  # noqa: BLE001
+                    LOGGER.exception(
+                        "Failed to deliver overdue reminder id=%s chat_id=%s",
+                        row["id"], row["chat_id"],
+                    )
                 reminder_store.mark_done(int(row["id"]))
+                fired_late += 1
                 continue
             delay = (remind_at - now).total_seconds()
             schedule_reminder_job(
@@ -942,6 +1109,8 @@ def build_application(settings: Settings) -> Application:
             restored += 1
         if restored:
             LOGGER.info("Restored %d pending reminders from DB", restored)
+        if fired_late:
+            LOGGER.info("Delivered %d overdue reminders on startup", fired_late)
 
     application = (
         Application.builder()
@@ -964,10 +1133,13 @@ def build_application(settings: Settings) -> Application:
     application.add_handler(CommandHandler("clear", clear_command))
     application.add_handler(CommandHandler("progress", toggle_progress))
     application.add_handler(CommandHandler("recap", recap_command))
+    application.add_handler(CommandHandler("debug", debug_command))
+    application.add_handler(CommandHandler("bad", bad_command))
     application.add_handler(CallbackQueryHandler(handle_recap_callback, pattern=r"^recap:(1h|1d)$"))
     application.add_handler(MessageHandler(filters.VOICE, handle_voice))
     application.add_handler(MessageHandler(filters.PHOTO, handle_photo))
     application.add_handler(MessageHandler(filters.TEXT & (~filters.COMMAND), handle_text))
+    application.add_error_handler(_global_error_handler)
 
     return application
 

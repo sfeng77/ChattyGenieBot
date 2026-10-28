@@ -115,6 +115,7 @@ def build_runtime(tmp_dir: Path, model_override: str | None, think_override: boo
     updates: Dict[str, Any] = {
         "sessions_db_path": tmp_dir / "sessions.db",
         "chat_history_db_path": tmp_dir / "chat_history.db",
+        "traces_db_path": tmp_dir / "traces.db",
         "history_prune_enabled": False,
     }
     if model_override:

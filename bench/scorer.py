@@ -12,13 +12,26 @@ A run "passes" overall only if every applicable axis passes.
 """
 from __future__ import annotations
 
+import re
 from typing import Any, Dict, List
+
+_CJK_ADJACENT_SPACE = re.compile(r"\s+(?=[一-鿿])|(?<=[一-鿿])\s+")
 
 
 def _norm(value: Any) -> Any:
     if isinstance(value, str):
         return value.strip().lower()
     return value
+
+
+def _collapse_cjk_spacing(text: str) -> str:
+    """Drop whitespace adjacent to a CJK character, e.g. "2026 年 7 月 3 日"
+    -> "2026年7月3日". Some models (gpt-oss) pad dates with spaces around
+    年/月/日; that's a valid rendering, not a wrong answer, so content
+    matching should be spacing-insensitive around CJK characters. Spacing
+    inside plain ASCII words/phrases (e.g. "alt A") is left untouched since
+    neither side of that whitespace is CJK."""
+    return _CJK_ADJACENT_SPACE.sub("", text)
 
 
 def _params_match(expected: Dict[str, Any], actual: Dict[str, Any]) -> Dict[str, Any]:
@@ -40,16 +53,16 @@ def _content_check(task: Dict[str, Any], response: str) -> Dict[str, Any]:
     (OR semantics); the outer list is AND semantics. response_must_not_contain
     is a flat list; none of its strings may appear.
     """
-    response_lower = (response or "").lower()
+    response_norm = _collapse_cjk_spacing((response or "").lower())
     violations: List[Dict[str, Any]] = []
 
     for item in task.get("response_must_contain", []):
         alternatives = item if isinstance(item, list) else [item]
-        if not any(alt.lower() in response_lower for alt in alternatives):
+        if not any(_collapse_cjk_spacing(alt.lower()) in response_norm for alt in alternatives):
             violations.append({"type": "missing", "expected_any_of": alternatives})
 
     for forbidden in task.get("response_must_not_contain", []):
-        if forbidden.lower() in response_lower:
+        if _collapse_cjk_spacing(forbidden.lower()) in response_norm:
             violations.append({"type": "forbidden_present", "string": forbidden})
 
     return {"ok": not violations, "violations": violations}

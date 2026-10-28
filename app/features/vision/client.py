@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import logging
 from typing import Optional
+from urllib.parse import urlparse, urlunparse
 
 import httpx
 from openai import AsyncOpenAI
@@ -57,8 +58,46 @@ async def analyze_image(
     if settings.openai_api_base:
         client_params["base_url"] = settings.openai_api_base
 
+    input_messages = [
+        {
+            "role": "system",
+            "content": [
+                {"type": "input_text", "text": system_prompt},
+            ],
+        },
+        {
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": prompt_text},
+                {"type": "input_image", "image_url": data_url},
+            ],
+        },
+    ]
+
     async with AsyncOpenAI(**client_params) as client:
         try:
+            response = await client.responses.create(
+                model=settings.vision_model,
+                input=input_messages,
+                temperature=request_temperature,
+                max_output_tokens=max_output_tokens,
+            )
+            text = _extract_text_from_response(response)
+            LOGGER.info("Vision model response received")
+            return text
+        except Exception as exc:  # noqa: BLE001
+            status = _extract_status_code(exc)
+            LOGGER.exception(
+                "Vision responses endpoint failed (status=%s): %s; attempting chat fallback",
+                status if status is not None else "n/a",
+                exc,
+                extra={
+                    "error_type": type(exc).__name__,
+                    "status_code": status,
+                    "error_message": str(exc),
+                },
+                exc_info=True,
+            )
             fallback_text = await _run_chat_fallback(
                 client=client,
                 model=settings.vision_model,
@@ -68,10 +107,128 @@ async def analyze_image(
                 temperature=request_temperature,
                 max_output_tokens=max_output_tokens,
             )
-        except Exception as exc:  # noqa: BLE001
-            LOGGER.exception("Vision model request failed", exc_info=True)
+            if fallback_text:
+                LOGGER.info("Vision model response received via chat fallback")
+                return fallback_text
+            ollama_chat_url = _resolve_ollama_chat_url(settings.openai_api_base)
+            if ollama_chat_url:
+                native_text = await _run_ollama_native_chat(
+                    chat_url=ollama_chat_url,
+                    model=settings.vision_model,
+                    system_prompt=system_prompt,
+                    prompt_text=prompt_text,
+                    image_base64=encoded,
+                    temperature=request_temperature,
+                    max_output_tokens=max_output_tokens,
+                    timeout=settings.vision_timeout,
+                )
+                if native_text:
+                    LOGGER.info("Vision model response received via Ollama native fallback")
+                    return native_text
+            raise
 
-    return fallback_text
+
+def _extract_text_from_response(response: object) -> str:
+    output = getattr(response, "output", None)
+    if isinstance(output, list):
+        for item in output:
+            if isinstance(item, dict):
+                content_parts = item.get("content", [])
+            else:
+                content_parts = getattr(item, "content", []) or []
+            if not isinstance(content_parts, list):
+                continue
+            for piece in content_parts:
+                if isinstance(piece, dict):
+                    piece_type = piece.get("type")
+                    piece_text = piece.get("text")
+                else:
+                    piece_type = getattr(piece, "type", None)
+                    piece_text = getattr(piece, "text", None)
+                if piece_type in {"output_text", "text"} and isinstance(piece_text, str):
+                    text = piece_text.strip()
+                    if text:
+                        return text
+
+    output_text = getattr(response, "output_text", None)
+    if isinstance(output_text, str) and output_text.strip():
+        return output_text.strip()
+
+    raise RuntimeError("vision model returned no text output")
+
+
+def _resolve_ollama_chat_url(openai_base_url: str | None) -> str | None:
+    if not openai_base_url:
+        return None
+    try:
+        parsed = urlparse(openai_base_url.strip())
+    except Exception:  # noqa: BLE001
+        return None
+    host = (parsed.hostname or "").lower()
+    if host not in {"localhost", "127.0.0.1", "::1"}:
+        return None
+    if parsed.scheme not in {"http", "https"}:
+        return None
+
+    base_path = (parsed.path or "").rstrip("/")
+    if base_path.endswith("/v1"):
+        base_path = base_path[:-3]
+    chat_path = f"{base_path}/api/chat" if base_path else "/api/chat"
+    return urlunparse((parsed.scheme, parsed.netloc, chat_path, "", "", ""))
+
+
+async def _run_ollama_native_chat(
+    *,
+    chat_url: str,
+    model: str,
+    system_prompt: str,
+    prompt_text: str,
+    image_base64: str,
+    temperature: float,
+    max_output_tokens: int,
+    timeout: float,
+) -> Optional[str]:
+    payload = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": prompt_text, "images": [image_base64]},
+        ],
+        "stream": False,
+        "options": {
+            "temperature": temperature,
+            "num_predict": max_output_tokens,
+        },
+    }
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            response = await client.post(chat_url, json=payload)
+            response.raise_for_status()
+            data = response.json()
+    except Exception as exc:  # noqa: BLE001
+        status = _extract_status_code(exc)
+        LOGGER.error(
+            "Ollama native chat fallback failed (status=%s): %s",
+            status if status is not None else "n/a",
+            exc,
+            extra={
+                "error_type": type(exc).__name__,
+                "status_code": status,
+                "error_message": str(exc),
+                "chat_url": chat_url,
+            },
+        )
+        return None
+
+    message = data.get("message") if isinstance(data, dict) else None
+    if isinstance(message, dict):
+        content = message.get("content")
+        if isinstance(content, str) and content.strip():
+            return content.strip()
+    response_text = data.get("response") if isinstance(data, dict) else None
+    if isinstance(response_text, str) and response_text.strip():
+        return response_text.strip()
+    return None
 
 
 async def _run_chat_fallback(
@@ -86,12 +243,10 @@ async def _run_chat_fallback(
 ) -> Optional[str]:
     """Try chat.completions as a fallback when responses.create is unavailable."""
 
-    messages = [
+    primary_messages = [
         {
             "role": "system",
-            "content": [
-                {"type": "text", "text": system_prompt},
-            ],
+            "content": system_prompt,
         },
         {
             "role": "user",
@@ -101,26 +256,46 @@ async def _run_chat_fallback(
             ],
         },
     ]
+    legacy_messages = [
+        {
+            "role": "system",
+            "content": system_prompt,
+        },
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": prompt_text},
+                {"type": "image_url", "image_url": data_url},
+            ],
+        },
+    ]
 
-    try:
-        chat = await client.chat.completions.create(
-            model=model,
-            messages=messages,
-            temperature=temperature,
-            max_tokens=max_output_tokens,
-        )
-    except Exception as exc:
-        fallback_status = _extract_status_code(exc)
-        LOGGER.exception(
+    chat = None
+    last_error: Exception | None = None
+    for messages in (primary_messages, legacy_messages):
+        try:
+            chat = await client.chat.completions.create(
+                model=model,
+                messages=messages,
+                temperature=temperature,
+                max_tokens=max_output_tokens,
+            )
+            break
+        except Exception as exc:  # noqa: BLE001
+            last_error = exc
+            continue
+
+    if chat is None:
+        fallback_status = _extract_status_code(last_error) if last_error is not None else None
+        LOGGER.error(
             "Chat fallback failed (status=%s): %s",
             fallback_status if fallback_status is not None else "n/a",
-            exc,
+            last_error if last_error is not None else "unknown error",
             extra={
-                "error_type": type(exc).__name__,
+                "error_type": type(last_error).__name__ if last_error is not None else "unknown",
                 "status_code": fallback_status,
-                "error_message": str(exc),
+                "error_message": str(last_error) if last_error is not None else "unknown error",
             },
-            exc_info=True,
         )
         return None
 

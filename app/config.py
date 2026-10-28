@@ -50,6 +50,7 @@ class Settings(BaseSettings):
     asr_beam_size: int = Field(1, alias="ASR_BEAM_SIZE")
     asr_vad_filter: bool = Field(True, alias="ASR_VAD_FILTER")
     asr_condition_on_previous_text: bool = Field(False, alias="ASR_CONDITION_ON_PREVIOUS_TEXT")
+    asr_max_message_age_s: int = Field(300, alias="ASR_MAX_MESSAGE_AGE_SECONDS")
     ffmpeg_path: str = Field("ffmpeg", alias="FFMPEG_PATH")
     max_audio_duration_s: int = Field(45, alias="MAX_AUDIO_DURATION_SECONDS")
     max_audio_size_mb: int = Field(20, alias="MAX_AUDIO_SIZE_MB")
@@ -69,6 +70,10 @@ class Settings(BaseSettings):
     whitelisted_user_ids: str | None = Field(None, alias="WHITELISTED_USER_IDS")
     sessions_db_path: Path = Field(Path("data") / "sessions" / "sessions.db", alias="SESSIONS_DB_PATH")
     chat_history_db_path: Path = Field(Path("data") / "history" / "chat_history.db", alias="CHAT_HISTORY_DB_PATH")
+    traces_db_path: Path = Field(Path("data") / "traces" / "traces.db", alias="TRACES_DB_PATH")
+    traces_enabled: bool = Field(True, alias="TRACES_ENABLED")
+    traces_retention_days: int = Field(60, alias="TRACES_RETENTION_DAYS")
+    traces_payload_max_chars: int = Field(2000, alias="TRACES_PAYLOAD_MAX_CHARS")
     model_config = {
         "env_file": ".env",
         "env_file_encoding": "utf-8",
@@ -90,5 +95,6 @@ def get_settings() -> Settings:
     settings = Settings()
     settings.sessions_db_path.parent.mkdir(parents=True, exist_ok=True)
     settings.chat_history_db_path.parent.mkdir(parents=True, exist_ok=True)
+    settings.traces_db_path.parent.mkdir(parents=True, exist_ok=True)
     settings.log_file_path.parent.mkdir(parents=True, exist_ok=True)
     return settings

@@ -14,7 +14,9 @@ from agents import (
     set_default_openai_api,
     set_default_openai_client,
     set_default_openai_key,
+    set_trace_processors,
     set_tracing_disabled,
+    trace,
 )
 from agents import ModelSettings
 from openai import AsyncOpenAI
@@ -25,6 +27,7 @@ from app.features.memory import create_search_memory_tool
 from app.features.reminder import current_chat_id
 from app.features.vision import create_disabled_vision_tool, create_vision_tool
 from app.features.web_search import WebSearchClient, create_disabled_web_search_tool, create_ollama_web_search_tool
+from app.observability import SQLiteTraceProcessor, TraceStore
 from app.progress import NullProgressDispatcher, ProgressDispatcher, ProgressHooks
 from app.prompt import CURRENT_TIME_PLACEHOLDER, current_datetime_line, get_agent_instructions
 from app.storage.chat_store import ChatStore
@@ -42,6 +45,18 @@ class AgentRuntime:
         set_default_openai_api("chat_completions")
         set_default_openai_key(settings.openai_api_key)
         set_tracing_disabled(not settings.openai_tracing_enabled)
+        self._trace_store: Optional[TraceStore] = None
+        if settings.traces_enabled:
+            self._trace_store = TraceStore(settings.traces_db_path)
+            if settings.traces_retention_days > 0:
+                self._trace_store.purge_older_than(settings.traces_retention_days)
+            # Local tracing must work regardless of openai_tracing_enabled (which only
+            # gates the SDK's OpenAI-backend export), and set_trace_processors replaces
+            # the default OpenAI-exporting processor entirely -- see app/observability/processor.py.
+            set_tracing_disabled(False)
+            set_trace_processors(
+                [SQLiteTraceProcessor(self._trace_store, payload_max_chars=settings.traces_payload_max_chars)]
+            )
         if settings.openai_api_base:
             client = AsyncOpenAI(
                 api_key=settings.openai_api_key,
@@ -144,6 +159,10 @@ class AgentRuntime:
     def get_db_connection(self):
         """Return the shared SQLite connection for additional stores."""
         return self._chat_store.get_connection()
+
+    def get_trace_store(self) -> Optional[TraceStore]:
+        """Return the trace store, or None if TRACES_ENABLED is off."""
+        return self._trace_store
 
     def add_tool(self, tool) -> None:
         """Append a tool to the agent after initial construction."""
@@ -305,9 +324,10 @@ class AgentRuntime:
         self._record_activity(chat_id)
         session = self._get_session(chat_id)
         _chat_id_token = current_chat_id.set(chat_id)
+        prune_info: Optional[Dict[str, Any]] = None
         if self._settings.history_prune_enabled:
             try:
-                await self._maybe_prune_session(session)
+                prune_info = await self._maybe_prune_session(session)
             except Exception:  # noqa: BLE001
                 LOGGER.exception("History pruning failed", exc_info=True)
         history_id = self._history_id(chat_id)
@@ -331,26 +351,42 @@ class AgentRuntime:
                 user_message=user_message,
                 result_char_limit=self._progress_result_char_limit,
             )
-        try:
+        turn_error: Optional[str] = None
+        trace_id: Optional[str] = None
+        with trace("turn", group_id=str(chat_id), metadata={"chat_id": chat_id}) as turn_trace:
+            trace_id = turn_trace.trace_id
             try:
-                result = await Runner.run(
-                    self._agent,
-                    user_message,
-                    session=session,
-                    hooks=hooks,
-                )
-            except Exception as exc:  # noqa: BLE001
-                if active_dispatcher is not None:
-                    await active_dispatcher.emit(
-                        {
-                            "type": "turn_failed",
-                            "text": str(exc),
-                            "meta": {"chat_id": chat_id, "exception_type": exc.__class__.__name__},
-                        }
+                try:
+                    result = await Runner.run(
+                        self._agent,
+                        user_message,
+                        session=session,
+                        hooks=hooks,
                     )
-                raise
-        finally:
-            current_chat_id.reset(_chat_id_token)
+                except Exception as exc:  # noqa: BLE001
+                    turn_error = f"{exc.__class__.__name__}: {exc}"
+                    if active_dispatcher is not None:
+                        await active_dispatcher.emit(
+                            {
+                                "type": "turn_failed",
+                                "text": str(exc),
+                                "meta": {"chat_id": chat_id, "exception_type": exc.__class__.__name__},
+                            }
+                        )
+                    raise
+            finally:
+                current_chat_id.reset(_chat_id_token)
+                if self._trace_store is not None:
+                    self._trace_store.upsert_trace(
+                        trace_id,
+                        chat_id=chat_id,
+                        user_input=user_message,
+                        model=self._settings.openai_model,
+                        session_items_before=(prune_info or {}).get("items_before"),
+                        pruned=(prune_info or {}).get("pruned"),
+                        prune_summary=(prune_info or {}).get("summary"),
+                        error=turn_error,
+                    )
         try:
             await self._maybe_trim_tool_outputs(session)
         except Exception:  # noqa: BLE001
@@ -375,6 +411,8 @@ class AgentRuntime:
                 )
             except Exception:  # noqa: BLE001
                 LOGGER.exception("Failed to persist assistant message", exc_info=True)
+        if self._trace_store is not None:
+            self._trace_store.upsert_trace(trace_id, final_response=response)
         return response
 
     def search_history(self, chat_id: int, query: str, *, limit: int = 50) -> List[Dict[str, Any]]:
@@ -528,12 +566,19 @@ class AgentRuntime:
         content = item.get("content")
         return isinstance(content, str) and content.startswith(_AUTO_SUMMARY_PREFIX)
 
-    async def _maybe_prune_session(self, session: SQLiteSession) -> None:
+    async def _maybe_prune_session(self, session: SQLiteSession) -> Dict[str, Any]:
+        """Prune `session` if it's grown past the threshold.
+
+        Returns a summary dict (`items_before`, `pruned`, `summary`) so callers
+        (currently `_run`, for turn tracing) can record what happened without
+        re-fetching the item count themselves.
+        """
         keep_last = max(1, int(self._settings.history_keep_last_items))
         threshold = max(keep_last + 1, int(self._settings.history_prune_threshold_items))
         items = await session.get_items()
-        if len(items) <= threshold:
-            return
+        items_before = len(items)
+        if items_before <= threshold:
+            return {"items_before": items_before, "pruned": False, "summary": None}
         older = items[:-keep_last]
         tail = items[-keep_last:]
 
@@ -558,6 +603,8 @@ class AgentRuntime:
             await session.add_items(latest_previous_summary + [summary_item] + tail)
         except Exception:  # noqa: BLE001
             LOGGER.exception("Failed to rewrite session history", exc_info=True)
+            return {"items_before": items_before, "pruned": False, "summary": None}
+        return {"items_before": items_before, "pruned": True, "summary": summary}
 
     def _trim_tool_output_item(self, item: Any, max_chars: int) -> Optional[Dict[str, Any]]:
         """Return a trimmed copy of a `function_call_output` item if its `output`
@@ -727,6 +774,11 @@ class AgentRuntime:
             self._chat_store.close()
         except Exception:  # noqa: BLE001
             LOGGER.exception("Failed to close chat store", exc_info=True)
+        if self._trace_store is not None:
+            try:
+                self._trace_store.close()
+            except Exception:  # noqa: BLE001
+                LOGGER.exception("Failed to close trace store", exc_info=True)
 
 
 __all__ = ["AgentRuntime"]
